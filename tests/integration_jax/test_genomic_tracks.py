@@ -43,6 +43,7 @@ class TestGenomicTracks:
     )
     @pytest.mark.parametrize("organism", ["human", "mouse"])
     @pytest.mark.parametrize("resolution", [1, 128])
+    @pytest.mark.parametrize("cached_predictions", ["full_float32", "mixed_precision"], indirect=True)
     def test_head_prediction_parity(
         self,
         cached_predictions,

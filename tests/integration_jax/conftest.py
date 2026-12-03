@@ -65,15 +65,19 @@ def run_jax_inference(jax_model):
     import jax.numpy as jnp
     from .fixture_utils import create_jax_forward_fn, jax_to_numpy
 
-    # Create forward function with float32 precision (matches PyTorch)
-    _forward, _apply_fn = create_jax_forward_fn(jax_model, use_float32=True)
+    # Forward functions keyed by use_float32 (True: full float32, False: bfloat16 mixed precision)
+    _apply_fns = {
+        True: create_jax_forward_fn(jax_model, use_float32=True)[1],
+        False: create_jax_forward_fn(jax_model, use_float32=False)[1],
+    }
 
-    def _run(sequence: np.ndarray, organism_index: int):
+    def _run(sequence: np.ndarray, organism_index: int, use_float32: bool = True):
         """Run JAX model inference using raw apply_fn for all resolutions.
 
         Args:
             sequence: One-hot encoded DNA (B, S, 4)
             organism_index: 0 for human, 1 for mouse
+            use_float32: If True, use float32 compute; if False, use bfloat16 mixed precision.
 
         Returns:
             Dict of predictions from JAX model
@@ -83,7 +87,7 @@ def run_jax_inference(jax_model):
         jax_org = jnp.array([organism_index] * batch_size, dtype=jnp.int32)
 
         # Use our recreated apply_fn to get all resolutions (both 1bp and 128bp)
-        outputs = _apply_fn(
+        outputs = _apply_fns[use_float32](
             jax_model._params,
             jax_model._state,
             jax_input,
@@ -154,14 +158,16 @@ def run_jax_inference_with_splice_site_positions(jax_model):
 def run_pytorch_inference(pytorch_model):
     """Factory fixture to run PyTorch inference."""
     import torch
+    from alphagenome_pytorch.config import DtypePolicy
     from .fixture_utils import pytorch_to_numpy
 
-    def _run(sequence: np.ndarray, organism_index: int):
+    def _run(sequence: np.ndarray, organism_index: int, use_float32: bool = True):
         """Run PyTorch model inference.
 
         Args:
             sequence: One-hot encoded DNA (B, S, 4)
             organism_index: 0 for human, 1 for mouse
+            use_float32: If True, use full float32; if False, use bfloat16 mixed precision.
 
         Returns:
             Dict of predictions from PyTorch model
@@ -171,8 +177,12 @@ def run_pytorch_inference(pytorch_model):
         pt_input = torch.tensor(sequence).to(device)
         pt_org = torch.tensor([organism_index] * batch_size, dtype=torch.long).to(device)
 
-        with torch.no_grad():
-            outputs = pytorch_model(pt_input, pt_org)
+        orig_policy = pytorch_model.dtype_policy
+        pytorch_model.dtype_policy = DtypePolicy.full_float32() if use_float32 else DtypePolicy.mixed_precision()
+        try:
+            outputs = pytorch_model.predict(pt_input, pt_org)
+        finally:
+            pytorch_model.dtype_policy = orig_policy
 
         return pytorch_to_numpy(outputs)
 
@@ -180,55 +190,10 @@ def run_pytorch_inference(pytorch_model):
 
 
 @pytest.fixture(scope="session")
-def cached_jax_predictions(random_dna_sequence, run_jax_inference):
-    """Cache JAX predictions only (no PyTorch).
-
-    Use this fixture in JAX-only tests to avoid loading PyTorch model.
-
-    Returns dict with structure:
-    {
-        "human": {...},
-        "mouse": {...},
-    }
-    """
-    from .fixture_utils import iterate_organisms
-
-    cache = {}
-    for org_name, org_idx in iterate_organisms():
-        cache[org_name] = run_jax_inference(random_dna_sequence, org_idx)
-
-    return cache
-
-
-@pytest.fixture(scope="session")
-def cached_pytorch_predictions(random_dna_sequence, run_pytorch_inference):
-    """Cache PyTorch predictions only (no JAX).
-
-    Use this fixture in PyTorch-only tests to avoid loading JAX model.
-    This is the recommended fixture for tests that don't need JAX comparison.
-
-    Returns dict with structure:
-    {
-        "human": {...},
-        "mouse": {...},
-    }
-    """
-    from .fixture_utils import iterate_organisms
-
-    cache = {}
-    for org_name, org_idx in iterate_organisms():
-        cache[org_name] = run_pytorch_inference(random_dna_sequence, org_idx)
-
-    return cache
-
-
-@pytest.fixture(scope="session")
-def cached_predictions(cached_jax_predictions, cached_pytorch_predictions):
-    """Cache predictions for both models (JAX and PyTorch).
-
-    This is a backward-compatibility fixture that combines cached_jax_predictions
-    and cached_pytorch_predictions. Use framework-specific fixtures when possible
-    to avoid loading both models unnecessarily.
+def cached_full_float32_predictions(
+    random_dna_sequence, run_jax_inference, run_pytorch_inference
+):
+    """Cache full-float32 predictions for both models (JAX and PyTorch).
 
     Returns dict with structure:
     {
@@ -236,13 +201,53 @@ def cached_predictions(cached_jax_predictions, cached_pytorch_predictions):
         "mouse": {"jax": {...}, "pytorch": {...}},
     }
     """
+    from .fixture_utils import iterate_organisms
+
     return {
-        org: {
-            "jax": cached_jax_predictions[org],
-            "pytorch": cached_pytorch_predictions[org]
+        org_name: {
+            "jax": run_jax_inference(random_dna_sequence, org_idx, use_float32=True),
+            "pytorch": run_pytorch_inference(random_dna_sequence, org_idx, use_float32=True),
         }
-        for org in ["human", "mouse"]
+        for org_name, org_idx in iterate_organisms()
     }
+
+
+@pytest.fixture(scope="session")
+def cached_mixed_precision_predictions(
+    random_dna_sequence, run_jax_inference, run_pytorch_inference
+):
+    """Cache bfloat16 mixed-precision predictions for both models (JAX and PyTorch).
+
+    Returns dict with structure:
+    {
+        "human": {"jax": {...}, "pytorch": {...}},
+        "mouse": {"jax": {...}, "pytorch": {...}},
+    }
+    """
+    from .fixture_utils import iterate_organisms
+
+    return {
+        org_name: {
+            "jax": run_jax_inference(random_dna_sequence, org_idx, use_float32=False),
+            "pytorch": run_pytorch_inference(random_dna_sequence, org_idx, use_float32=False),
+        }
+        for org_name, org_idx in iterate_organisms()
+    }
+
+
+@pytest.fixture
+def cached_predictions(request):
+    """Cached JAX and PyTorch predictions for a given precision.
+
+    Defaults to ``"full_float32"`` when used directly, or accepts
+    ``"full_float32"`` / ``"mixed_precision"`` via indirect parametrization.
+    """
+    precision = getattr(request, "param", "full_float32")
+    if precision == "full_float32":
+        return request.getfixturevalue("cached_full_float32_predictions")
+    if precision == "mixed_precision":
+        return request.getfixturevalue("cached_mixed_precision_predictions")
+    raise ValueError(f"Unknown precision: {precision}")
 
 
 @pytest.fixture(scope="session")

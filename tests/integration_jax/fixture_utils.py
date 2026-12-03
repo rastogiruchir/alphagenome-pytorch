@@ -277,7 +277,7 @@ def pytorch_to_numpy(x):
     if x is None:
         return None
     elif isinstance(x, torch.Tensor):
-        return x.cpu().numpy().astype(np.float32)
+        return x.float().cpu().numpy()
     elif isinstance(x, dict):
         return {k: pytorch_to_numpy(v) for k, v in x.items()}
     return x

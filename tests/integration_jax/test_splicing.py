@@ -134,7 +134,7 @@ class TestSpliceSitesJunction:
 
     NUM_TRACKS = 734
     JAX_OUTPUT_NAME = "splice_sites_junction"
-    PT_OUTPUT_NAME = "splice_junctions"
+    PT_OUTPUT_NAME = "splice_sites_junction"
 
     @pytest.mark.parametrize("organism", ["human", "mouse"])
     def test_junction_comparison(
